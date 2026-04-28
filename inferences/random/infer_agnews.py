@@ -1,0 +1,241 @@
+import torch
+from transformers import pipeline, BitsAndBytesConfig, AutoModelForCausalLM, AutoTokenizer
+import pandas as pd
+import random
+from sklearn.metrics import classification_report
+from tqdm import tqdm
+import os
+import re
+import torch
+
+
+MODEL_NAME = "llama"   # options: "llama", "gemma", "phi"
+max_tokens="Set max tokens for generation here (e.g., 6, 10, etc.)"
+hf_token = "Your Hugging face token"
+
+
+if MODEL_NAME == "llama":
+    model_id = "meta-llama/Llama-3.3-70B-Instruct"
+
+    quantization_config = BitsAndBytesConfig(
+        load_in_8bit=True,
+    )
+
+    tokenizer = AutoTokenizer.from_pretrained(model_id, token=hf_token)
+
+    model = AutoModelForCausalLM.from_pretrained(
+        model_id,
+        device_map="cuda:0",
+        quantization_config=quantization_config,
+        token=hf_token,
+    )
+
+    pipe = pipeline(
+        "text-generation",
+        model=model,
+        tokenizer=tokenizer,
+    )
+
+elif MODEL_NAME == "gemma":
+    model_id = "google/gemma-2-9b-it"
+
+    pipe = pipeline(
+        "text-generation",
+        model=model_id,
+        torch_dtype=torch.bfloat16,
+        device_map="cuda:0",
+        token=hf_token,
+    )
+
+elif MODEL_NAME == "phi":
+    model_id = "microsoft/phi-4"
+
+    pipe = pipeline(
+        "text-generation",
+        model=model_id,
+        torch_dtype=torch.bfloat16,
+        device_map="cuda:0",
+        token=hf_token,
+    )
+
+else:
+    raise ValueError("Invalid MODEL_NAME. Choose from: 'llama', 'gemma', 'phi'")
+
+
+root = "Path to the folder containing the exemplar CSV files"
+test_csv = "Path to the CSV file containing the test dataset"
+preds_path = "Path to the folder where the predictions will be saved"
+result_file_name = "Path to the file where the evaluation results will be saved"
+
+IDX2NAME = {0: "World", 1: "Sports", 2: "Business", 3: "Sci/Tech"}
+NAME2IDX = {v: k for k, v in IDX2NAME.items()}
+
+
+RE_SCI = re.compile(
+    r"\b(?:sci(?:ence)?\s*[\/\-& ]?\s*tech(?:nology)?|science\s*(?:and|&)\s*technology|sci\s*tech)\b",
+    re.I
+)
+RE_BUS = re.compile(r"\bbusiness\b", re.I)
+RE_SPORTS = re.compile(r"\bsports?\b", re.I)
+RE_WORLD = re.compile(r"\bworld\b", re.I)
+
+def ensure_text_column(df: pd.DataFrame) -> pd.DataFrame:
+    if "text" in df.columns:
+        return df
+    if "title" in df.columns and "description" in df.columns:
+        df = df.copy()
+        df["text"] = (df["title"].astype(str).fillna("") + " - " +
+                      df["description"].astype(str).fillna("")).str.strip(" -")
+        return df
+    raise ValueError("CSV must contain 'text' or both 'title' and 'description'.")
+
+def normalize_label_to_name(val) -> str:
+    try:
+        i = int(str(val).strip().split()[0])
+        if i in IDX2NAME: return IDX2NAME[i]
+    except Exception:
+        pass
+    s = str(val).strip().lower()
+    if s in {"world"}: return "World"
+    if s in {"sport", "sports"}: return "Sports"
+    if s in {"business", "biz"}: return "Business"
+    if s in {"sci/tech", "sci-tech", "sci tech", "science & technology", "science and technology", "science technology"}:
+        return "Sci/Tech"
+    if RE_SCI.search(s): return "Sci/Tech"
+    if RE_BUS.search(s): return "Business"
+    if RE_SPORTS.search(s): return "Sports"
+    if RE_WORLD.search(s): return "World"
+    raise ValueError(f"Cannot normalize label: {val!r}")
+
+def strict_label_from_text(text: str):
+    if not isinstance(text, str):
+        return None
+    s = re.sub(r"\s+", " ", text).strip().lower()
+    if RE_SCI.search(s) or s in {"sci/tech", "sci-tech", "sci tech", "science & technology", "science and technology"}:
+        return "Sci/Tech"
+    if RE_BUS.search(s): return "Business"
+    if RE_SPORTS.search(s): return "Sports"
+    if RE_WORLD.search(s): return "World"
+    if s in {"world", "sports", "business"}:
+        return s.capitalize()
+    return None
+
+def create_examples(texts, labels, shuffle='False'):
+    random.seed(42)
+    ex = []
+    for t, y in zip(texts, labels):
+        ex.append({"text": t, "label": normalize_label_to_name(y)})
+    if shuffle == 'True':
+        random.shuffle(ex)
+    return ex
+
+def get_messages(examples):
+    ex = "Few examples are given here:\n\n"
+    for e in examples:
+        ex += f"Text: {e['text']}\nLabel: {e['label']}\n\n"
+    return [{"role": "user", "content": ex}]
+
+def get_response(outputs):
+    output_dic = outputs[0]["generated_text"][-1]
+    return output_dic.get("content", "")
+
+def pick_label_column(df):
+    if "label" in df.columns: return "label"
+    if "label_text" in df.columns: return "label_text"
+    raise ValueError("CSV must have 'label' or 'label_text'.")
+
+files = [f for f in os.listdir(root) if f.endswith(".csv")]
+results = {}
+
+test_df = pd.read_csv(test_csv)
+test_df = ensure_text_column(test_df)
+
+lab_col = pick_label_column(test_df)
+texts_all = test_df["text"].tolist()
+y_true_name = [normalize_label_to_name(v) for v in test_df[lab_col].tolist()]
+y_true_num  = [NAME2IDX[n] for n in y_true_name]
+
+system_prompt = (
+    "You are an assistant. Your task is to read a news headline/brief and answer strictly with "
+    "one label: World | Sports | Business | Sci/Tech. Do NOT include any explanation."
+)
+
+for prompt_file in files:
+    print(f"Processing: {prompt_file}")
+    prompt_path = os.path.join(root, prompt_file)
+    prompt_df = pd.read_csv(prompt_path)
+    try:
+        prompt_df = ensure_text_column(prompt_df)
+    except ValueError as e:
+        print(f"  Skipping (no text fields): {e}")
+        continue
+
+    try:
+        p_lab_col = pick_label_column(prompt_df)
+    except ValueError as e:
+        print(f"  Skipping (no label field): {e}")
+        continue
+
+    prompt_examples = create_examples(
+        prompt_df["text"].tolist(),
+        prompt_df[p_lab_col].tolist(),
+        shuffle='True'
+    )
+
+    few_shot_messages = get_messages(prompt_examples)
+    few_shot_messages[0]["content"] = system_prompt + "\n\n" + few_shot_messages[0]["content"]
+
+    preds_names = []
+    kept_true = []
+    kept_texts = []
+    raw_outputs = []
+    
+    for txt, ynum in tqdm(zip(texts_all, y_true_num), total=len(y_true_num)):
+        test_msg = [{
+            "role": "user",
+            "content": f"{few_shot_messages[0]['content']}Text: {txt}\n"
+                       f"Answer (World | Sports | Business | Sci/Tech):"
+        }]
+
+        outputs = pipe(
+            test_msg,
+            max_new_tokens=max_tokens,
+            pad_token_id=pipe.tokenizer.eos_token_id,
+            do_sample=False,
+        )
+        resp = get_response(outputs)
+        raw_outputs.append(resp)
+        parsed = strict_label_from_text(resp)
+        if parsed is not None:
+            preds_names.append(parsed)
+            kept_true.append(ynum)
+            kept_texts.append(txt)
+        
+    if len(preds_names) == 0:
+        print(f"  No valid parsed predictions for {prompt_file}.")
+        continue
+
+    y_pred_num = [NAME2IDX[n] for n in preds_names]
+    report = classification_report(kept_true, y_pred_num, output_dict=True, zero_division=0)
+    f1 = report["macro avg"]["f1-score"]
+    print(f"prompt_file: {prompt_file}, F1: {f1:.4f}")
+    results[prompt_file] = f1
+
+    out_df = pd.DataFrame({
+        "text": kept_texts,
+        "label": kept_true,
+        "prediction": y_pred_num,
+        "prediction_text": preds_names,
+        "RawModelOutput": raw_outputs[:len(kept_texts)],
+    })
+    out_path = os.path.join(preds_path, prompt_file)
+    out_df.to_csv(f"{out_path}_{MODEL_NAME}.csv", index=False)
+    print(f"{prompt_file}: Saved to {out_path}")
+
+if results:
+    scores_df = pd.DataFrame(results.items(), columns=["Prompt", "F1"])
+    scores_df.sort_values("F1", ascending=False, inplace=True)
+    scores_df.to_csv(result_file_name, index=False)
+    print(f"Saved summary scores to: {result_file_name}")
+else:
+    print("No results to save (no prompt files produced valid predictions).")
